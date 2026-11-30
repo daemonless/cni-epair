@@ -207,6 +207,40 @@ own_gateway_info() {
             "$state_dir/$container_id.gw" 2>/dev/null
 }
 
+get_epair_exact() {
+    local container_id="$1" ifname="$2"
+    local state_dir="${CNI_EPAIR_STATE:-/var/run/cni/freebsd-epair}"
+    local file="$state_dir/$container_id"
+    [ -f "$file" ] && [ -n "$ifname" ] || return 0
+    awk -v iface="$ifname" 'NF >= 2 && $1 == iface { print $2; exit }' "$file" 2>/dev/null || true
+}
+
+# Fallback lookup by interface description when /var/run state is missing.
+# Tags are set on epair_a at ADD time as "cni-epair:<container_id>:<ifname>".
+find_epair_by_desc() {
+    local container_id="$1" ifname="${2:-}"
+    local iface desc want_prefix="cni-epair:${container_id}:"
+    local want_exact="${want_prefix}${ifname}"
+    for iface in $(ifconfig -g epair 2>/dev/null || true); do
+        case "$iface" in
+            *a) ;;
+            *) continue ;;
+        esac
+        desc=$(ifconfig "$iface" 2>/dev/null | sed -n 's/^[[:space:]]*description: //p' | head -1)
+        [ -n "$desc" ] || continue
+        if [ -n "$ifname" ]; then
+            if [ "$desc" = "$want_exact" ]; then
+                printf '%s\n' "$iface"
+                return 0
+            fi
+        else
+            case "$desc" in
+                "${want_prefix}"*) printf '%s\n' "$iface" ;;
+            esac
+        fi
+    done
+}
+
 del_epair() {
     local container_id="$1"
     local state_dir="${CNI_EPAIR_STATE:-/var/run/cni/freebsd-epair}"
@@ -294,15 +328,17 @@ dhcp_hostname() {
 # Prints "<address>/<prefix> <gateway> <dns>"; empty on failure.
 dhcp_lease() {
     local iface="$1"
-    local dir="${CNI_EPAIR_RUN:-/var/run}/cni-epair-dhcp.$$"
+    DHCP_DIR="${CNI_EPAIR_RUN:-/var/run}/cni-epair-dhcp.$$"
+    DHCP_PID=""
+    DHCP_LEASE=""
     local wait_max="${CNI_EPAIR_DHCP_TIMEOUT:-20}"
-    mkdir -p "$dir" || return 1
+    mkdir -p "$DHCP_DIR" || { DHCP_DIR=""; return 1; }
 
     # The output path is baked into the script rather than passed in the
     # environment: dhclient builds the script's environment itself and does not
     # pass ours through, so an exported variable never arrives.
-    printf '#!/bin/sh\nLEASE_OUT=%s\n' "$dir/result" > "$dir/script"
-    cat >> "$dir/script" <<'EOS'
+    printf '#!/bin/sh\nLEASE_OUT=%s\n' "$DHCP_DIR/result" > "$DHCP_DIR/script"
+    cat >> "$DHCP_DIR/script" <<'EOS'
 case "$reason" in
 BOUND|RENEW|REBIND|REBOOT)
     printf '%s %s %s %s\n' "$new_ip_address" "$new_subnet_mask" \
@@ -311,34 +347,34 @@ BOUND|RENEW|REBIND|REBOOT)
 esac
 exit 0
 EOS
-    chmod 0755 "$dir/script"
-    echo "interface \"$iface\" { send host-name \"$(dhcp_hostname)\"; script \"$dir/script\"; }" > "$dir/conf"
+    chmod 0755 "$DHCP_DIR/script"
+    echo "interface \"$iface\" { send host-name \"$(dhcp_hostname)\"; script \"$DHCP_DIR/script\"; }" > "$DHCP_DIR/conf"
 
-    dhclient -d -c "$dir/conf" -l "$dir/lease" -p "$dir/pid" "$iface" \
+    dhclient -d -c "$DHCP_DIR/conf" -l "$DHCP_DIR/lease" -p "$DHCP_DIR/pid" "$iface" \
         >>"$LOG_FILE" 2>&1 &
-    local dhpid=$!
+    DHCP_PID=$!
 
     local waited=0
-    while [ ! -s "$dir/result" ] && [ "$waited" -lt "$wait_max" ]; do
-        kill -0 "$dhpid" 2>/dev/null || break
+    while [ ! -s "$DHCP_DIR/result" ] && [ "$waited" -lt "$wait_max" ]; do
+        kill -0 "$DHCP_PID" 2>/dev/null || break
         sleep 1
         waited=$((waited + 1))
     done
-    kill "$dhpid" 2>/dev/null || true
-    wait "$dhpid" 2>/dev/null || true
-    if [ -f "$dir/pid" ]; then
-        kill "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/null || true
+    kill "$DHCP_PID" 2>/dev/null || true
+    wait "$DHCP_PID" 2>/dev/null || true
+    DHCP_PID=""
+    if [ -f "$DHCP_DIR/pid" ]; then
+        kill "$(cat "$DHCP_DIR/pid" 2>/dev/null)" 2>/dev/null || true
     fi
 
-    local out=""
-    if [ -s "$dir/result" ]; then
+    if [ -s "$DHCP_DIR/result" ]; then
         local addr mask routers dns
-        read -r addr mask routers dns < "$dir/result"
+        read -r addr mask routers dns < "$DHCP_DIR/result"
         [ -n "$mask" ] || mask=255.255.255.0
-        out="$addr/$(mask2prefix "$mask") ${routers%% *} ${dns%% *}"
+        DHCP_LEASE="$addr/$(mask2prefix "$mask") ${routers%% *} ${dns%% *}"
     fi
-    rm -rf "$dir"
-    echo "$out"
+    rm -rf "$DHCP_DIR"
+    DHCP_DIR=""
 }
 
 cmd_add() {
@@ -504,6 +540,18 @@ cmd_add() {
     local epair_b=$(echo "$epair_a" | sed 's/a$/b/')
     log "ADD: created $epair_a / $epair_b for $ifname"
 
+    # If ADD is re-run for the exact same (container, ifname), destroy the
+    # prior host end before replacing the state line so it cannot leak.
+    local prev_epair
+    prev_epair=$(get_epair_exact "$CNI_CONTAINERID" "$ifname")
+    if [ -n "$prev_epair" ] && [ "$prev_epair" != "$epair_a" ]; then
+        ifconfig "$prev_epair" destroy 2>/dev/null || true
+        log "ADD: destroyed previous $prev_epair for $ifname before replacing"
+    fi
+
+    # Tag host end with container+ifname so DEL can recover if /var/run state is lost.
+    ifconfig "$epair_a" description "cni-epair:${CNI_CONTAINERID}:${ifname}" 2>/dev/null || true
+
     # Save for cleanup
     save_epair "$CNI_CONTAINERID" "$ifname" "$epair_a"
 
@@ -513,12 +561,43 @@ cmd_add() {
     # step that actually builds the network is checked, and the epair we already
     # created is destroyed before bailing out so a failed ADD leaves nothing
     # behind on the bridge.
-    fail_add() {
-        log "ADD: FAILED: $1"
+    cleanup_add_state() {
+        if [ -n "${DHCP_PID:-}" ]; then
+            kill "$DHCP_PID" 2>/dev/null || true
+            DHCP_PID=""
+        fi
+        if [ -n "${DHCP_DIR:-}" ]; then
+            if [ -f "$DHCP_DIR/pid" ]; then
+                kill "$(cat "$DHCP_DIR/pid" 2>/dev/null)" 2>/dev/null || true
+            fi
+            rm -rf "$DHCP_DIR" 2>/dev/null || true
+            DHCP_DIR=""
+        fi
         ifconfig "$epair_a" destroy 2>/dev/null || true
         remove_epair_entry "$CNI_CONTAINERID" "$ifname" ""
+    }
+
+    fail_add() {
+        trap - INT TERM HUP
+        log "ADD: FAILED: $1"
+        cleanup_add_state
         die "$1"
     }
+
+    cleanup_add_on_signal() {
+        local sig="$1"
+        trap - INT TERM HUP
+        log "ADD: interrupted by SIG$sig; cleaning up $epair_a ($ifname)"
+        cleanup_add_state
+        case "$sig" in
+            HUP) exit 129 ;;
+            INT) exit 130 ;;
+            *)   exit 143 ;;
+        esac
+    }
+    trap 'cleanup_add_on_signal INT' INT
+    trap 'cleanup_add_on_signal TERM' TERM
+    trap 'cleanup_add_on_signal HUP' HUP
 
     # Both ends, before the bridge sees the member and before the move.
     if [ -n "$mtu" ]; then
@@ -547,7 +626,8 @@ cmd_add() {
     if [ -n "$use_dhcp" ]; then
         ifconfig "$epair_b" up 2>/dev/null ||
             fail_add "could not bring up $epair_b for DHCP"
-        local lease=$(dhcp_lease "$epair_b")
+        dhcp_lease "$epair_b"
+        local lease="$DHCP_LEASE"
         log "ADD: dhcp lease=$lease"
         [ -z "$lease" ] && fail_add "no DHCP response on $bridge for $epair_b"
         ip=$(echo "$lease" | awk '{print $1}')
@@ -645,6 +725,7 @@ cmd_add() {
 )
 }
 EOF
+    trap - INT TERM HUP
     log "ADD: completed output"
     exit 0
 }
@@ -659,13 +740,21 @@ cmd_del() {
     local epair_a
     if [ -n "$ifname" ]; then
         epair_a=$(get_epair "$CNI_CONTAINERID" "$ifname")
+        if [ -z "$epair_a" ]; then
+            epair_a=$(find_epair_by_desc "$CNI_CONTAINERID" "$ifname")
+        fi
         if [ -n "$epair_a" ]; then
             ifconfig "$epair_a" destroy 2>/dev/null || true
             log "DEL: destroyed $epair_a ($ifname)"
         fi
         remove_epair_entry "$CNI_CONTAINERID" "$ifname" "$net_name"
     else
-        for epair_a in $(get_epair "$CNI_CONTAINERID"); do
+        local epairs
+        epairs=$(get_epair "$CNI_CONTAINERID")
+        if [ -z "$epairs" ]; then
+            epairs=$(find_epair_by_desc "$CNI_CONTAINERID")
+        fi
+        for epair_a in $epairs; do
             [ -n "$epair_a" ] || continue
             ifconfig "$epair_a" destroy 2>/dev/null || true
             log "DEL: destroyed $epair_a"
@@ -857,7 +946,7 @@ nv_teardown() {
     local ifname=$(nv_str "$in" interface_name)
     local net_name=$(nv_str "$in" name)
     printf '{"cniVersion":"1.0.0","name":"%s","type":"epair","ipam":{"type":"none"}}\n' "$net_name" |
-        CNI_COMMAND=DEL CNI_CONTAINERID="$id" CNI_IFNAME="$ifname" "$0" >/dev/null
+        CNI_COMMAND=DEL CNI_CONTAINERID="$id" CNI_IFNAME="${ifname:-eth0}" "$0" >/dev/null
 }
 
 case "${1:-}" in

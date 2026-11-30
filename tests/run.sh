@@ -28,10 +28,22 @@ case "$*" in
         echo epair0a
     fi
     ;;
+"-g epair")
+    for e in ${STUB_EPAIR_LIST:-}; do echo "$e"; done
+    ;;
+*" description "*)
+    if [ -n "${STUB_DESC_DIR:-}" ]; then
+        printf '%s\n' "${*#* description }" > "$STUB_DESC_DIR/${1}"
+    fi
+    ;;
 nobridge) exit 1 ;;
 bridge0) printf 'bridge0: flags=8843<UP> metric 0 mtu %s\n\tbridge flags=%s\n' "${BRIDGE_MTU:-1500}" "${BRIDGE_FLAGS:-0}" ;;
-epair0a) printf 'epair0a: flags=8843<UP>\n\tether 02:00:00:00:00:0a\n' ;;
-epair*a) printf '%s: flags=8843<UP>\n\tether 02:00:00:00:00:0a\n' "$*" ;;
+epair*a)
+    printf '%s: flags=8843<UP>\n\tether 02:00:00:00:00:0a\n' "$*"
+    if [ -n "${STUB_DESC_DIR:-}" ] && [ -f "$STUB_DESC_DIR/$*" ]; then
+        printf '\tdescription: %s\n' "$(cat "$STUB_DESC_DIR/$*")"
+    fi
+    ;;
 "-j 7 eth0") printf 'eth0: flags=8843<UP>\n\tether 02:00:00:00:00:0b\n' ;;
 "-j 7 eth"*) printf '%s: flags=8843<UP>\n\tether 02:00:00:00:00:0b\n' "${*#-j 7 }" ;;
 esac
@@ -73,9 +85,11 @@ echo "dhclient $*" >> "$STUB_LOG"
 conf=$3
 echo "dhclient-conf $(cat "$conf")" >> "$STUB_LOG"
 script=$(sed -n 's/.*script "\([^"]*\)".*/\1/p' "$conf")
-reason=BOUND new_ip_address=192.168.1.50 new_subnet_mask=255.255.255.0 \
-    new_routers=192.168.1.1 new_domain_name_servers="192.168.1.53 1.1.1.1" \
-    sh "$script"
+if [ "${STUB_DHCP_HANG:-0}" != "1" ]; then
+    reason=BOUND new_ip_address=192.168.1.50 new_subnet_mask=255.255.255.0 \
+        new_routers=192.168.1.1 new_domain_name_servers="192.168.1.53 1.1.1.1" \
+        sh "$script"
+fi
 exec sleep 30
 EOF
 
@@ -383,6 +397,52 @@ nv teardown "$ID" "$(nvnet '' '')"
 [ "$rc" -eq 0 ] && ok "netavark teardown: exit 0" || bad "netavark teardown: exit $rc" "$out"
 called "netavark teardown: epair destroyed" "ifconfig epair0a destroy"
 [ ! -e "$T/state/$ID" ] && ok "netavark teardown: state removed" || bad "netavark teardown: state removed"
+
+# Teardown hardening: description tagging + missing-state fallback
+mkdir -p "$T/desc"
+rm -f "$T/state/$ID" "$T/state/$ID.gw"
+nv setup "$ID" "$(nvnet '' ',"static_ips":["10.0.0.9"]')" STUB_DESC_DIR="$T/desc"
+called "hardening: ADD tags epair description" "ifconfig epair0a description cni-epair:$ID:eth0"
+rm -f "$T/state/$ID" "$T/state/$ID.gw"
+nv teardown "$ID" "$(nvnet '' '')" STUB_DESC_DIR="$T/desc" STUB_EPAIR_LIST="epair0a epair9a"
+[ "$rc" -eq 0 ] && ok "hardening: DEL missing state exit 0" || bad "hardening: DEL missing state exit $rc" "$out"
+called "hardening: DEL missing state destroys epair0a by desc" "ifconfig epair0a destroy"
+not_called "hardening: DEL missing state spares untagged epair9a" "epair9a destroy"
+
+# Teardown hardening: nv_teardown with empty interface_name defaults to eth0 and spares eth1
+printf 'eth0 epair20a\neth1 epair21a\n' > "$T/state/$ID"
+nv teardown "$ID" "$(nvnet_named_iface nv-vlan4 '' '' '')"
+[ "$rc" -eq 0 ] && ok "hardening: nv_teardown empty ifname exit 0" || bad "hardening: nv_teardown empty ifname exit $rc" "$out"
+called "hardening: nv_teardown empty ifname destroys eth0 (epair20a)" "ifconfig epair20a destroy"
+not_called "hardening: nv_teardown empty ifname spares eth1 (epair21a)" "epair21a destroy"
+[ "$(cat "$T/state/$ID" 2>/dev/null)" = "eth1 epair21a" ] && ok "hardening: nv_teardown empty ifname keeps eth1 state" || bad "hardening: nv_teardown empty ifname state" "$(cat "$T/state/$ID" 2>/dev/null)"
+
+# Teardown hardening: re-running ADD for same (container, ifname) destroys previous epair
+rm -f "$T/state/$CNI_CONTAINERID" "$T/state/$CNI_CONTAINERID.gw"
+echo 30 > "$T/ep_seq"
+run ADD "$(conf '' static)" CNI_ARGS="IP=192.168.1.50/24" CNI_IFNAME=eth0 EP_COUNTER_FILE="$T/ep_seq"
+run ADD "$(conf '' static)" CNI_ARGS="IP=192.168.1.51/24" CNI_IFNAME=eth0 EP_COUNTER_FILE="$T/ep_seq"
+[ "$rc" -eq 0 ] && ok "hardening: duplicate ADD same ifname exit 0" || bad "hardening: duplicate ADD same ifname exit $rc" "$out"
+called "hardening: duplicate ADD destroys prior epair30a" "ifconfig epair30a destroy"
+[ "$(cat "$T/state/$CNI_CONTAINERID" 2>/dev/null)" = "eth0 epair31a" ] && ok "hardening: duplicate ADD keeps new epair31a" || bad "hardening: duplicate ADD state" "$(cat "$T/state/$CNI_CONTAINERID" 2>/dev/null)"
+
+# Teardown hardening: SIGTERM mid-DHCP cleans up epair, state, and dhcp run dir
+rm -f "$T/state/$CNI_CONTAINERID" "$T/state/$CNI_CONTAINERID.gw"
+: > "$STUB_LOG"
+printf '%s\n' "$(conf '' dhcp)" | env CNI_COMMAND=ADD CNI_IFNAME=eth0 STUB_DHCP_HANG=1 CNI_EPAIR_DHCP_TIMEOUT=15 sh "$PLUGIN" >/dev/null 2>&1 &
+sig_pid=$!
+i=0
+while [ "$i" -lt 20 ] && ! grep -q '^dhclient ' "$STUB_LOG" 2>/dev/null; do
+    sleep 0.2
+    i=$((i + 1))
+done
+kill -TERM "$sig_pid" 2>/dev/null || true
+wait "$sig_pid" 2>/dev/null
+sig_rc=$?
+[ "$sig_rc" -ne 0 ] && ok "hardening: SIGTERM mid-DHCP exits non-zero ($sig_rc)" || bad "hardening: SIGTERM mid-DHCP exit 0"
+called "hardening: SIGTERM mid-DHCP destroys epair0a" "ifconfig epair0a destroy"
+[ ! -e "$T/state/$CNI_CONTAINERID" ] && ok "hardening: SIGTERM mid-DHCP removes state" || bad "hardening: SIGTERM mid-DHCP state left" "$(cat "$T/state/$CNI_CONTAINERID" 2>/dev/null)"
+[ -z "$(ls -A "$T/run" 2>/dev/null)" ] && ok "hardening: SIGTERM mid-DHCP cleans dhcp run dir" || bad "hardening: SIGTERM mid-DHCP run dir left" "$(ls -A "$T/run")"
 
 echo
 echo "$pass passed, $fail failed"
