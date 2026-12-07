@@ -250,6 +250,8 @@ Or by hand:
 
 ```sh
 install -m 555 epair /usr/local/libexec/cni/epair
+install -m 555 epair /usr/local/libexec/netavark/epair
+install -m 444 cni-epair.8 /usr/local/share/man/man8/cni-epair.8
 ```
 
 Verify what is installed:
